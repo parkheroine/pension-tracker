@@ -5,6 +5,9 @@ import com.juyeon.pension_tracker.infra.dto.DartDisclosureResponse;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
+import org.springframework.web.client.HttpClientErrorException;
+import org.springframework.web.client.HttpServerErrorException;
+import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClientException;
 import org.springframework.web.client.RestTemplate;
 import org.springframework.web.util.UriComponentsBuilder;
@@ -14,33 +17,45 @@ import javax.xml.stream.XMLStreamReader;
 import java.io.*;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
 /**
  * 금융감독원 DART Open API 호출 클라이언트.
  * 대량보유 상황보고(majorstock)와 기업개황(company) API를 제공한다.
- * 호출 실패 시 최대 3회 재시도한다.
  */
 @Slf4j
 @Component
 public class DartApiClient {
 
-    private static final int MAX_RETRY = 3;
-    private static final long RETRY_DELAY_MS = 1000;
+    private static final int MAX_ATTEMPTS = 3;
+    private static final long INITIAL_RETRY_DELAY_MS = 1000;
+    private static final long MAX_RETRY_DELAY_MS = 8000;
+    private static final double JITTER_RATIO = 0.2;
     private static final String STATUS_OK = "000";
 
     private final RestTemplate restTemplate;
     private final String apiKey;
     private final String baseUrl;
+    private final RetrySleeper retrySleeper;
 
     public DartApiClient(
             RestTemplate restTemplate,
             @Value("${dart.api.key}") String apiKey,
             @Value("${dart.api.base-url}") String baseUrl) {
+        this(restTemplate, apiKey, baseUrl, Thread::sleep);
+    }
+
+    DartApiClient(
+            RestTemplate restTemplate,
+            String apiKey,
+            String baseUrl,
+            RetrySleeper retrySleeper) {
         this.restTemplate = restTemplate;
         this.apiKey = apiKey;
         this.baseUrl = baseUrl;
+        this.retrySleeper = retrySleeper;
     }
 
     /**
@@ -169,34 +184,69 @@ public class DartApiClient {
         return corpCodeMap;
     }
 
-    /**
-     * API 호출 실패 시 최대 3회 재시도.
-     * 각 재시도 사이에 1초 간격을 둔다.
-     */
     private <T> T executeWithRetry(String url, Class<T> responseType, String corpCode) {
         RestClientException lastException = null;
 
-        for (int attempt = 1; attempt <= MAX_RETRY; attempt++) {
+        for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
             try {
-                log.debug("DART API 호출 시도 {}/{} (corp_code: {})", attempt, MAX_RETRY, corpCode);
+                log.debug("DART API 호출 시도 {}/{} (corp_code: {})", attempt, MAX_ATTEMPTS, corpCode);
                 return restTemplate.getForObject(url, responseType);
             } catch (RestClientException e) {
                 lastException = e;
-                log.warn("DART API 호출 실패 {}/{} (corp_code: {}): {}", attempt, MAX_RETRY, corpCode, e.getMessage());
+                log.warn("DART API 호출 실패 {}/{} (corp_code: {}): {}", attempt, MAX_ATTEMPTS, corpCode, e.getMessage());
 
-                if (attempt < MAX_RETRY) {
-                    try {
-                        Thread.sleep(RETRY_DELAY_MS);
-                    } catch (InterruptedException ie) {
-                        Thread.currentThread().interrupt();
-                        throw new DartApiException("DART API 호출 중 인터럽트 발생", ie);
-                    }
+                if (!isRetryable(e)) {
+                    throw new DartApiException(
+                            String.format("재시도할 수 없는 DART API 오류 (corp_code: %s)", corpCode), e);
+                }
+
+                if (attempt < MAX_ATTEMPTS) {
+                    long delayMs = calculateBackoffDelay(attempt);
+                    log.warn("DART API 재시도 대기: {}ms (다음 시도: {}/{}, corp_code: {})",
+                            delayMs, attempt + 1, MAX_ATTEMPTS, corpCode);
+                    sleep(delayMs);
                 }
             }
         }
 
         throw new DartApiException(
-                String.format("DART API 호출 %d회 재시도 실패 (corp_code: %s)", MAX_RETRY, corpCode),
+                String.format("DART API 최대 %d회 시도 실패 (corp_code: %s)", MAX_ATTEMPTS, corpCode),
                 lastException);
+    }
+
+    private boolean isRetryable(RestClientException exception) {
+        if (exception instanceof ResourceAccessException
+                || exception instanceof HttpServerErrorException) {
+            return true;
+        }
+
+        if (exception instanceof HttpClientErrorException clientError) {
+            return clientError.getStatusCode().value() == 429;
+        }
+
+        return false;
+    }
+
+    private long calculateBackoffDelay(int failedAttempt) {
+        long exponentialDelay = Math.min(
+                MAX_RETRY_DELAY_MS,
+                INITIAL_RETRY_DELAY_MS * (1L << Math.max(0, failedAttempt - 1)));
+        long jitterRange = Math.max(1, (long) (exponentialDelay * JITTER_RATIO));
+        long jitter = ThreadLocalRandom.current().nextLong(-jitterRange, jitterRange + 1);
+        return Math.max(0, Math.min(MAX_RETRY_DELAY_MS, exponentialDelay + jitter));
+    }
+
+    private void sleep(long delayMs) {
+        try {
+            retrySleeper.sleep(delayMs);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new DartApiException("DART API 호출 중 인터럽트 발생", e);
+        }
+    }
+
+    @FunctionalInterface
+    interface RetrySleeper {
+        void sleep(long delayMs) throws InterruptedException;
     }
 }
